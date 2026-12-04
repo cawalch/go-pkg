@@ -11,17 +11,53 @@ import (
 
 // Surface summarizes the security-relevant executable surface of a JS/TS file.
 type Surface struct {
-	Imports           []string // module specifiers from import/require
-	Calls             []string // called identifiers/methods (e.g. "fetch", "eval", "execSync", "RegExp.exec")
-	URLs              []string // http(s) URLs found in string/template literals
-	HasBulkEnvRead    bool     // JSON.stringify(process.env), Object.keys(process.env), Object.assign(..., process.env)
-	HasSecretEnvRead  bool     // process.env.NPM_TOKEN / AWS_SECRET_ACCESS_KEY / GITHUB_TOKEN / ...
-	HasDynamicRequire bool     // require(nonLiteral) or import(nonLiteral)
-	HasEncodedExec    bool     // eval/new Function wrapping atob/Buffer.from/String.fromCharCode
-	HasClipboardAPI   bool     // navigator.clipboard / electron.clipboard / clipboard.readText
-	HasPersistence    bool     // writeFile/appendFile targeting autostart/LaunchAgents/.vscode/tasks.json/.claude/
-	HasCollectorURL   bool     // webhook.site, discord.com/api/webhooks, api.telegram.org, ngrok, pastebin
-	HasNetworkCall    bool     // fetch(, axios.post/put/get, http(s).request/get, XMLHttpRequest, WebSocket
+	Imports              []string // module specifiers from import/require
+	Calls                []string // called identifiers/methods (e.g. "fetch", "eval", "execSync", "ua.exec")
+	URLs                 []string // http(s) URLs found in string/template literals
+	HasBulkEnvRead       bool     // JSON.stringify(process.env), Object.keys(process.env), Object.assign(..., process.env)
+	HasSecretEnvRead     bool     // process.env.NPM_TOKEN / AWS_SECRET_ACCESS_KEY / GITHUB_TOKEN / ...
+	HasDynamicRequire    bool     // require(nonLiteral) or import(nonLiteral)
+	HasEncodedExec       bool     // eval/Function/vm.run*/Module._compile wrapping atob/Buffer.from/String.fromCharCode
+	HasObfuscatedStrings bool     // string literal with >= 6 consecutive \xHH or \uHHHH escapes
+	HasClipboardAPI      bool     // navigator.clipboard / electron.clipboard / clipboard.readText
+	HasPersistence       bool     // file write/exec paired with autostart/LaunchAgents/.vscode/tasks.json/.claude/.github/workflows
+	HasCollectorURL      bool     // webhook.site, discord.com/api/webhooks, api.telegram.org, ngrok, pastebin
+	HasNetworkCall       bool     // fetch(, axios.post/put/get, http(s).request/get, XMLHttpRequest
+}
+
+// SurfaceDiff describes security-relevant capabilities added between two versions.
+type SurfaceDiff struct {
+	AddedNetworkCall    bool
+	AddedBulkEnvRead    bool
+	AddedSecretEnvRead  bool
+	AddedEncodedExec    bool
+	AddedDynamicRequire bool
+	AddedPersistence    bool
+	AddedCollectorURL   bool
+	AddedURLs           []string
+}
+
+// Diff compares before and after Surfaces and returns newly introduced capabilities.
+func Diff(before, after Surface) SurfaceDiff {
+	d := SurfaceDiff{
+		AddedNetworkCall:    !before.HasNetworkCall && after.HasNetworkCall,
+		AddedBulkEnvRead:    !before.HasBulkEnvRead && after.HasBulkEnvRead,
+		AddedSecretEnvRead:  !before.HasSecretEnvRead && after.HasSecretEnvRead,
+		AddedEncodedExec:    !before.HasEncodedExec && after.HasEncodedExec,
+		AddedDynamicRequire: !before.HasDynamicRequire && after.HasDynamicRequire,
+		AddedPersistence:    !before.HasPersistence && after.HasPersistence,
+		AddedCollectorURL:   !before.HasCollectorURL && after.HasCollectorURL,
+	}
+	seen := make(map[string]bool, len(before.URLs))
+	for _, u := range before.URLs {
+		seen[u] = true
+	}
+	for _, u := range after.URLs {
+		if !seen[u] {
+			d.AddedURLs = append(d.AddedURLs, u)
+		}
+	}
+	return d
 }
 
 // HasCall reports whether any of the named functions/methods was called in executable code.
@@ -108,6 +144,10 @@ func scanInto(src []byte, s *Surface) {
 	var prevCall string // tracks outer call for EncodedExec / EnvBulk
 	var expectFromImport bool
 	var strStart int
+	var hasPersistencePath bool
+	var hasWriteOrExec bool
+	// templateBraces tracks nested `{` inside `${...}` template interpolations.
+	var templateBraces []int
 
 	for i := 0; i < n; i++ {
 		b := src[i]
@@ -147,17 +187,41 @@ func scanInto(src []byte, s *Surface) {
 				i++
 				continue
 			}
+			if state == stTemplate && b == '$' && i+1 < n && src[i+1] == '{' {
+				// Flush template chunk before `${...}` and switch to code mode.
+				inspectStringLiteral(src[strStart:i], prevIdent, expectFromImport, s, &hasPersistencePath, addImport, addURL)
+				templateBraces = append(templateBraces, 1)
+				i++
+				state = stCode
+				canRegex = true
+				continue
+			}
 			closed := (state == stSingle && b == '\'') ||
 				(state == stDouble && b == '"') ||
 				(state == stTemplate && b == '`')
 			if closed {
 				lit := src[strStart:i]
-				inspectStringLiteral(lit, prevIdent, expectFromImport, s, addImport, addURL)
+				inspectStringLiteral(lit, prevIdent, expectFromImport, s, &hasPersistencePath, addImport, addURL)
 				expectFromImport = false
 				state = stCode
 				canRegex = false
 			}
 			continue
+		}
+
+		// Track `{` / `}` for returning from `${...}` back into stTemplate.
+		if len(templateBraces) > 0 {
+			if b == '{' {
+				templateBraces[len(templateBraces)-1]++
+			} else if b == '}' {
+				templateBraces[len(templateBraces)-1]--
+				if templateBraces[len(templateBraces)-1] == 0 {
+					templateBraces = templateBraces[:len(templateBraces)-1]
+					state = stTemplate
+					strStart = i + 1
+					continue
+				}
+			}
 		}
 
 		// stCode
@@ -234,10 +298,12 @@ func scanInto(src []byte, s *Surface) {
 				switch callName {
 				case "fetch", "axios.post", "axios.put", "axios.get", "http.request", "https.request", "http.get", "https.get", "XMLHttpRequest.open":
 					s.HasNetworkCall = true
-				case "eval", "Function":
+				case "writeFile", "writeFileSync", "fs.writeFile", "fs.writeFileSync", "appendFile", "appendFileSync", "fs.appendFile", "fs.appendFileSync", "createWriteStream", "fs.createWriteStream", "execSync", "child_process.execSync", "spawn", "child_process.spawn":
+					hasWriteOrExec = true
+				case "eval", "Function", "vm.runInThisContext", "vm.runInNewContext", "vm.runInContext", "Module._compile":
 					prevCall = callName
 				case "atob", "Buffer.from", "String.fromCharCode":
-					if prevCall == "eval" || prevCall == "Function" {
+					if prevCall == "eval" || prevCall == "Function" || prevCall == "vm.runInThisContext" || prevCall == "vm.runInNewContext" || prevCall == "vm.runInContext" || prevCall == "Module._compile" {
 						s.HasEncodedExec = true
 					}
 				case "require", "import":
@@ -275,9 +341,12 @@ func scanInto(src []byte, s *Surface) {
 			canRegex = b == '=' || b == '(' || b == '[' || b == ',' || b == ':' || b == ';' || b == '!' || b == '&' || b == '|' || b == '?' || b == '{' || b == '}' || b == '~' || b == '^' || b == '+' || b == '-' || b == '*' || b == '%' || b == '<' || b == '>'
 		}
 	}
+	if hasPersistencePath && hasWriteOrExec {
+		s.HasPersistence = true
+	}
 }
 
-func inspectStringLiteral(lit []byte, prevIdent string, expectFromImport bool, s *Surface, addImport, addURL func(string)) {
+func inspectStringLiteral(lit []byte, prevIdent string, expectFromImport bool, s *Surface, hasPersistencePath *bool, addImport, addURL func(string)) {
 	if len(lit) == 0 {
 		return
 	}
@@ -285,6 +354,9 @@ func inspectStringLiteral(lit []byte, prevIdent string, expectFromImport bool, s
 		if !bytes.ContainsAny(lit, " \t\n") && len(lit) < 160 {
 			addImport(string(lit))
 		}
+	}
+	if hasEscapeRun(lit) {
+		s.HasObfuscatedStrings = true
 	}
 	lower := strings.ToLower(string(lit))
 	if strings.Contains(lower, "http://") || strings.Contains(lower, "https://") {
@@ -298,10 +370,29 @@ func inspectStringLiteral(lit []byte, prevIdent string, expectFromImport bool, s
 	}
 	for _, p := range []string{".config/autostart", "launchagents", "launchdaemons", "systemd/system", ".ssh/authorized_keys", ".vscode/tasks.json", ".claude/", ".github/workflows/"} {
 		if strings.Contains(lower, p) {
-			s.HasPersistence = true
+			*hasPersistencePath = true
 			break
 		}
 	}
+}
+
+func hasEscapeRun(lit []byte) bool {
+	if len(lit) < 24 {
+		return false
+	}
+	run := 0
+	for i := 0; i+3 < len(lit); i++ {
+		if lit[i] == '\\' && (lit[i+1] == 'x' || lit[i+1] == 'u') {
+			run++
+			if run >= 6 {
+				return true
+			}
+			i += 3
+			continue
+		}
+		run = 0
+	}
+	return false
 }
 
 func extractURLsFromLiteral(lit string, addURL func(string)) {

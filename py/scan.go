@@ -19,10 +19,57 @@ type Surface struct {
 	HasEnvRead           bool     // os.environ / os.getenv
 	HasBulkEnvRead       bool     // os.environ.copy() / dict(os.environ) / json.dumps(dict(os.environ))
 	HasNetworkCall       bool     // urlopen, requests.get/post, urllib.request, http.client, socket.socket
-	HasEncodedExec       bool     // exec/eval wrapping b64decode/zlib.decompress/codecs.decode/fromhex
+	HasEncodedExec       bool     // exec/eval wrapping b64decode/zlib.decompress/codecs.decode/fromhex/marshal.loads
 	HasSysModulesExec    bool     // sys.modules access + exec/eval (DevGating shape)
 	HasCmdClassOverwrite bool     // cmdclass= in setup.py
+	HasNativeLoad        bool     // ctypes.CDLL / ctypes.WinDLL / mmap.mmap
+	HasDynamicImport     bool     // __import__(...) / importlib.import_module(...)
 	HasExfilEndpoint     bool     // webhook.site, requestbin, pipedream, ngrok.io, 169.254.169.254, /proc/self/mem
+}
+
+// SurfaceDiff describes security-relevant Python capabilities added between two versions.
+type SurfaceDiff struct {
+	AddedNetworkCall       bool
+	AddedEnvRead           bool
+	AddedBulkEnvRead       bool
+	AddedEncodedExec       bool
+	AddedSysModulesExec    bool
+	AddedCmdClassOverwrite bool
+	AddedNativeLoad        bool
+	AddedCredFileReads     []string
+	AddedURLs              []string
+}
+
+// Diff compares before and after Surfaces and returns newly introduced capabilities.
+func Diff(before, after Surface) SurfaceDiff {
+	d := SurfaceDiff{
+		AddedNetworkCall:       !before.HasNetworkCall && after.HasNetworkCall,
+		AddedEnvRead:           !before.HasEnvRead && after.HasEnvRead,
+		AddedBulkEnvRead:       !before.HasBulkEnvRead && after.HasBulkEnvRead,
+		AddedEncodedExec:       !before.HasEncodedExec && after.HasEncodedExec,
+		AddedSysModulesExec:    !before.HasSysModulesExec && after.HasSysModulesExec,
+		AddedCmdClassOverwrite: !before.HasCmdClassOverwrite && after.HasCmdClassOverwrite,
+		AddedNativeLoad:        !before.HasNativeLoad && after.HasNativeLoad,
+	}
+	seenCreds := make(map[string]bool, len(before.CredFileReads))
+	for _, c := range before.CredFileReads {
+		seenCreds[c] = true
+	}
+	for _, c := range after.CredFileReads {
+		if !seenCreds[c] {
+			d.AddedCredFileReads = append(d.AddedCredFileReads, c)
+		}
+	}
+	seenURLs := make(map[string]bool, len(before.URLs))
+	for _, u := range before.URLs {
+		seenURLs[u] = true
+	}
+	for _, u := range after.URLs {
+		if !seenURLs[u] {
+			d.AddedURLs = append(d.AddedURLs, u)
+		}
+	}
+	return d
 }
 
 // HasCall reports whether any of the named functions/methods was called.
@@ -107,6 +154,9 @@ func scanInto(src []byte, s *Surface) {
 	var inImportLine bool
 	var inFromImport bool
 	var strStart int
+	var strIsFString bool
+	var fstringStack []pyState
+	var fstringBraces []int
 
 	for i := 0; i < n; i++ {
 		b := src[i]
@@ -145,11 +195,40 @@ func scanInto(src []byte, s *Surface) {
 				i++
 				continue
 			}
+			if strIsFString && b == '{' {
+				if i+1 < n && src[i+1] == '{' {
+					i++ // escaped {{
+					continue
+				}
+				inspectPyLiteral(src[strStart:i], prevCall, s, addURL, addCred)
+				fstringStack = append(fstringStack, state)
+				fstringBraces = append(fstringBraces, 1)
+				state = pyCode
+				continue
+			}
 			if (state == pySingle && b == '\'') || (state == pyDouble && b == '"') {
 				inspectPyLiteral(src[strStart:i], prevCall, s, addURL, addCred)
+				strIsFString = false
 				state = pyCode
 			}
 			continue
+		}
+
+		// Track `{` / `}` inside f-string interpolations.
+		if len(fstringBraces) > 0 {
+			if b == '{' {
+				fstringBraces[len(fstringBraces)-1]++
+			} else if b == '}' {
+				fstringBraces[len(fstringBraces)-1]--
+				if fstringBraces[len(fstringBraces)-1] == 0 {
+					fstringBraces = fstringBraces[:len(fstringBraces)-1]
+					state = fstringStack[len(fstringStack)-1]
+					fstringStack = fstringStack[:len(fstringStack)-1]
+					strIsFString = true
+					strStart = i + 1
+					continue
+				}
+			}
 		}
 
 		// pyCode
@@ -163,6 +242,8 @@ func scanInto(src []byte, s *Surface) {
 				state = pyTripleSingle
 				continue
 			}
+			strIsFString = prevIdent == "f" || prevIdent == "F" || prevIdent == "fr" || prevIdent == "rf"
+			prevIdent = ""
 			state = pySingle
 			strStart = i + 1
 			continue
@@ -173,6 +254,8 @@ func scanInto(src []byte, s *Surface) {
 				state = pyTripleDouble
 				continue
 			}
+			strIsFString = prevIdent == "f" || prevIdent == "F" || prevIdent == "fr" || prevIdent == "rf"
+			prevIdent = ""
 			state = pyDouble
 			strStart = i + 1
 			continue
@@ -246,7 +329,7 @@ func scanInto(src []byte, s *Surface) {
 				case "exec", "eval", "compile":
 					prevCall = prevIdent
 					hasExecEval = true
-				case "open", "Path", "expanduser", "os.path.join", "pathlib.Path":
+				case "open", "Path", "expanduser", "os.path.expanduser", "os.path.join", "pathlib.Path", "joinpath":
 					prevCall = prevIdent
 				case "os.environ.copy":
 					s.HasBulkEnvRead = true
@@ -254,9 +337,13 @@ func scanInto(src []byte, s *Surface) {
 					if windowContains(src[i+1:], "os.environ") {
 						s.HasBulkEnvRead = true
 					}
+				case "ctypes.CDLL", "ctypes.WinDLL", "CDLL", "WinDLL", "mmap.mmap":
+					s.HasNativeLoad = true
+				case "__import__", "importlib.import_module", "import_module":
+					s.HasDynamicImport = true
 				case "urlopen", "urllib.request.urlopen", "requests.get", "requests.post", "requests.put", "requests.request", "httpx.get", "httpx.post", "http.client.HTTPSConnection", "http.client.HTTPConnection", "socket.socket", "socket.create_connection":
 					s.HasNetworkCall = true
-				case "b64decode", "base64.b64decode", "zlib.decompress", "codecs.decode", "bytes.fromhex", "fromhex":
+				case "b64decode", "base64.b64decode", "zlib.decompress", "codecs.decode", "bytes.fromhex", "fromhex", "marshal.loads":
 					if prevCall == "exec" || prevCall == "eval" {
 						s.HasEncodedExec = true
 					}
@@ -297,7 +384,7 @@ func inspectPyLiteral(lit []byte, prevCall string, s *Surface, addURL, addCred f
 		}
 	}
 	// Only record credential file paths when paired with a file-read/path call!
-	if prevCall == "open" || prevCall == "Path" || prevCall == "expanduser" || prevCall == "os.path.join" || prevCall == "pathlib.Path" {
+	if prevCall == "open" || prevCall == "Path" || prevCall == "expanduser" || prevCall == "os.path.expanduser" || prevCall == "os.path.join" || prevCall == "pathlib.Path" || prevCall == "joinpath" {
 		for _, cred := range []string{".npmrc", ".aws/credentials", ".git-credentials", ".azure/", ".pypirc", ".ssh/id_rsa", ".ssh/id_ed25519"} {
 			if strings.Contains(lower, cred) {
 				addCred(cred)
