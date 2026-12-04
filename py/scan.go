@@ -383,7 +383,7 @@ func inspectPyLiteral(lit []byte, prevCall string, s *Surface, addURL, addCred f
 			break
 		}
 	}
-	// Only record credential file paths when paired with a file-read/path call!
+	// Record credential file paths only when paired with a file-read or path primitive.
 	if prevCall == "open" || prevCall == "Path" || prevCall == "expanduser" || prevCall == "os.path.expanduser" || prevCall == "os.path.join" || prevCall == "pathlib.Path" || prevCall == "joinpath" {
 		for _, cred := range []string{".npmrc", ".aws/credentials", ".git-credentials", ".azure/", ".pypirc", ".ssh/id_rsa", ".ssh/id_ed25519"} {
 			if strings.Contains(lower, cred) {

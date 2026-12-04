@@ -2,4 +2,4 @@
 
 ## Reporting a Vulnerability
 
-If you discover a parser panic, unbounded allocation, or bypass in `go-pkg`, please report it privately via GitHub Security Advisories on `cawalch/go-pkg` rather than opening a public issue.
+If you discover a parser panic, unbounded allocation, or detection bypass in `go-pkg`, report it privately through GitHub Security Advisories on `cawalch/go-pkg` instead of opening a public issue.

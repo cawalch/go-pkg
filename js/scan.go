@@ -307,7 +307,7 @@ func scanInto(src []byte, s *Surface) {
 						s.HasEncodedExec = true
 					}
 				case "require", "import":
-					// Peek next non-space byte: if not a quote, it's dynamic!
+					// Peek at the next non-space byte: a non-quote token indicates a dynamic import or require.
 					j := i + 1
 					for j < n && isSpace(src[j]) {
 						j++
