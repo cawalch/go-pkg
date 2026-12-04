@@ -71,6 +71,108 @@ if delta.AddedNetworkCall && delta.AddedEncodedExec {
 }
 ```
 
+## Example detections and YARA rules
+
+### Bind `go-pkg` facts to `go-yara`
+
+Expose `go-pkg` and `go-pkg/js` facts to `go-yara` with `compiler.Module` and `compiler.WithModuleData`:
+
+```go
+var npmModule = compiler.Module{
+	Name: "pkg",
+	Schema: &compiler.ModuleSchema{Fields: map[string]compiler.ModuleField{
+		"install_entry":   {Kind: compiler.ModuleBoolean},
+		"generated":       {Kind: compiler.ModuleBoolean},
+		"js_collector":    {Kind: compiler.ModuleBoolean},
+		"js_network_call": {Kind: compiler.ModuleBoolean},
+		"js_secret_env":   {Kind: compiler.ModuleBoolean},
+		"js_bulk_env":     {Kind: compiler.ModuleBoolean},
+		"js_encoded_exec": {Kind: compiler.ModuleBoolean},
+		"js_persistence":  {Kind: compiler.ModuleBoolean},
+	}},
+}
+
+func scanFileOptions(manifest pkg.Manifest, memberPath string, src []byte) []compiler.ScannerOption {
+	reaches, resolved := manifest.ReachesFile(memberPath)
+	surf := js.Scan(src)
+
+	facts := struct {
+		InstallEntry  *bool `yara:"install_entry"`
+		Generated     bool  `yara:"generated"`
+		JSCollector   bool  `yara:"js_collector"`
+		JSNetworkCall bool  `yara:"js_network_call"`
+		JSSecretEnv   bool  `yara:"js_secret_env"`
+		JSBulkEnv     bool  `yara:"js_bulk_env"`
+		JSEncodedExec bool  `yara:"js_encoded_exec"`
+		JSPersistence bool  `yara:"js_persistence"`
+	}{
+		Generated:     pkg.IsGeneratedJS(src),
+		JSCollector:   surf.HasCollectorURL,
+		JSNetworkCall: surf.HasNetworkCall,
+		JSSecretEnv:   surf.HasSecretEnvRead,
+		JSBulkEnv:     surf.HasBulkEnvRead,
+		JSEncodedExec: surf.HasEncodedExec,
+		JSPersistence: surf.HasPersistence,
+	}
+	if resolved {
+		facts.InstallEntry = &reaches
+	}
+	return []compiler.ScannerOption{compiler.WithModuleData(npmModule.Name, facts)}
+}
+```
+
+### Example YARA rules
+
+Pair those bound facts with YARA conditions to eliminate comment, docstring, and bundle false positives:
+
+```yara
+import "pkg"
+
+rule NPM_Install_Lifecycle_Downloader_Exec {
+    strings:
+        $download = /(https?:\/\/[^\s'"<>]+|fetch\s*\(|axios\.(get|post)|curl\s)/ ascii nocase
+        $execute  = /(child_process|execSync|execFile|spawnSync)/ ascii nocase
+    condition:
+        // Fire only on files invoked by preinstall/install/postinstall (or
+        // unresolved shell hooks), never on unrelated bundled CLIs.
+        (pkg.install_entry or not defined pkg.install_entry) and $download and $execute
+}
+
+rule NPM_Environment_Secret_Exfil {
+    condition:
+        // Require a real network call in executable code so validation error
+        // strings (for example, Discord webhook format hints) do not fire.
+        pkg.js_collector and pkg.js_network_call and (pkg.js_secret_env or pkg.js_bulk_env)
+}
+
+rule NPM_Obfuscated_Module_Loading {
+    condition:
+        // Catches eval/Function/vm.runIn*/Module._compile wrapping atob or
+        // Buffer.from, including inside ${...} template interpolations.
+        pkg.js_encoded_exec
+}
+
+rule NPM_Persistence_Mechanism {
+    strings:
+        $remote = /https?:\/\// ascii nocase
+    condition:
+        // Fires only when autostart, .vscode/tasks.json, .claude/, or
+        // .github/workflows/ paths appear alongside a file write or exec call.
+        pkg.js_persistence and $remote
+}
+```
+
+### Common supply-chain use cases
+
+| Threat or false-positive pattern | How `go-pkg` handles it |
+|---|---|
+| Bundled CLI mentions `npm_package_name` without any install hook | `Manifest.ReachesFile` returns `reaches=false, resolved=true`, suppressing lifecycle rules. |
+| Validation error string contains `discord.com/api/webhooks` | `js.Scan` sets `HasCollectorURL=true` and `HasNetworkCall=false`, preventing exfiltration alerts. |
+| Python `setup.py` docstring mentions `.npmrc` | `py.Scan` skips triple-quoted docstrings and only records `CredFileReads` paired with `open`, `Path`, `expanduser`, or `joinpath`. |
+| `preinstall` hook drops a second-stage payload | `ParseNPMManifest` tracks `preinstall`, `install`, and `postinstall` equally. |
+| Encrypted `DevGating` `.pth` startup hook | `py.Scan` flags `HasSysModulesExec` and `HasEncodedExec`. |
+| Clean `v1.0.0` followed by poisoned `v1.0.1` | `js.Diff` and `py.Diff` surface newly added network, environment, execution, and URL capabilities. |
+
 ## Verify locally
 
 Run the formatter check, `go vet`, race-enabled unit tests, linter, and fuzz smoke tests:
