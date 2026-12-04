@@ -71,11 +71,67 @@ if delta.AddedNetworkCall && delta.AddedEncodedExec {
 }
 ```
 
-## Example detections and YARA rules
+## Why pair `go-pkg` with YARA
 
-### Bind `go-pkg` facts to `go-yara`
+The value of YARA is authoring, reviewing, and shipping detections as `.yar` rules without modifying or recompiling Go code. `go-pkg` acts as the pure-Go parser layer—just as [`go-pe`](https://github.com/cawalch/go-pe) backs `import "pe"` in [`go-yara`](https://github.com/cawalch/go-yara)—so rule authors can combine structural package and syntax predicates with YARA's string and regex engine directly in `.yar` files.
 
-Expose `go-pkg` and `go-pkg/js` facts to `go-yara` with `compiler.Module` and `compiler.WithModuleData`:
+### Two integration models in `go-yara`
+
+1. **Built-in `js` and `py` modules (recommended for `.yar` authoring):** `go-yara` runs `js.Scan` or `py.Scan` lazily on the scanned buffer when a rule includes `import "js"` or `import "py"`, and exposes parameterized functions (`js.calls("...")`, `js.imports("...")`, `py.imports("...")`, `py.cred_reads("...")`) alongside boolean surface flags. Adding a new detection rule requires only a `.yar` change, with no Go struct updates.
+2. **Host-bound `pkg` module (for cross-file manifest facts):** Because `package.json` and `pyproject.toml` live outside individual `.js` or `.py` buffers, the host scanner parses the manifest once per archive and binds `pkg` facts via `compiler.WithModuleData`.
+
+### Write detections in YARA, not Go
+
+With `js`, `py`, and `pkg` exposed to `go-yara`, you can express new campaign detections purely in YARA grammar:
+
+```yara
+import "js"
+import "pkg"
+
+rule NPM_Install_Lifecycle_Downloader_Exec {
+    strings:
+        $download = /(https?:\/\/[^\s'"<>]+|fetch\s*\(|axios\.(get|post)|curl\s)/ ascii nocase
+    condition:
+        // Evaluates only files reached by preinstall/install/postinstall.
+        (pkg.install_entry or not defined pkg.install_entry) and
+        js.imports("child_process") and
+        (js.calls("execSync") or js.calls("spawn")) and
+        $download
+}
+
+rule NPM_Environment_Secret_Exfil {
+    condition:
+        // Distinguishes real network calls from validation error strings.
+        js.has_collector_url and js.has_network_call and
+        (js.has_secret_env_read or js.has_bulk_env_read)
+}
+
+rule NPM_Obfuscated_Module_Loading {
+    condition:
+        js.has_encoded_exec or
+        (js.has_dynamic_require and js.has_obfuscated_strings)
+}
+```
+
+```yara
+import "py"
+
+rule Py_DevGating_Stager {
+    condition:
+        // Detects sys.modules-gated or encoded execution in .pth and setup.py files.
+        py.has_sys_modules_exec or py.has_encoded_exec
+}
+
+rule Py_Install_Credential_Theft {
+    condition:
+        // Ignores docstrings; requires an actual file-read primitive plus network call.
+        py.cred_reads(".npmrc") and py.has_network_call
+}
+```
+
+### Host binding example (`compiler.Module`)
+
+If your scanner binds `go-pkg` directly via `go-yara`'s `compiler.Module` API without modifying `go-yara`, expose the fields you need in `compiler.ModuleSchema` and attach them per file with `compiler.WithModuleData`:
 
 ```go
 var npmModule = compiler.Module{
@@ -118,47 +174,6 @@ func scanFileOptions(manifest pkg.Manifest, memberPath string, src []byte) []com
 		facts.InstallEntry = &reaches
 	}
 	return []compiler.ScannerOption{compiler.WithModuleData(npmModule.Name, facts)}
-}
-```
-
-### Example YARA rules
-
-Pair those bound facts with YARA conditions to eliminate comment, docstring, and bundle false positives:
-
-```yara
-import "pkg"
-
-rule NPM_Install_Lifecycle_Downloader_Exec {
-    strings:
-        $download = /(https?:\/\/[^\s'"<>]+|fetch\s*\(|axios\.(get|post)|curl\s)/ ascii nocase
-        $execute  = /(child_process|execSync|execFile|spawnSync)/ ascii nocase
-    condition:
-        // Fire only on files invoked by preinstall/install/postinstall (or
-        // unresolved shell hooks), never on unrelated bundled CLIs.
-        (pkg.install_entry or not defined pkg.install_entry) and $download and $execute
-}
-
-rule NPM_Environment_Secret_Exfil {
-    condition:
-        // Require a real network call in executable code so validation error
-        // strings (for example, Discord webhook format hints) do not fire.
-        pkg.js_collector and pkg.js_network_call and (pkg.js_secret_env or pkg.js_bulk_env)
-}
-
-rule NPM_Obfuscated_Module_Loading {
-    condition:
-        // Catches eval/Function/vm.runIn*/Module._compile wrapping atob or
-        // Buffer.from, including inside ${...} template interpolations.
-        pkg.js_encoded_exec
-}
-
-rule NPM_Persistence_Mechanism {
-    strings:
-        $remote = /https?:\/\// ascii nocase
-    condition:
-        // Fires only when autostart, .vscode/tasks.json, .claude/, or
-        // .github/workflows/ paths appear alongside a file write or exec call.
-        pkg.js_persistence and $remote
 }
 ```
 
