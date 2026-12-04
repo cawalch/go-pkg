@@ -2,7 +2,7 @@
 
 `go-pkg` is a zero-dependency Go library for parsing software distribution packages (npm tarballs, PyPI wheels, and PyPI source distributions) and scanning JavaScript, TypeScript, and Python files for security-relevant execution surfaces.
 
-Use `go-pkg` to expose structured package metadata and lexical code facts to static scanners—such as [`go-yara`](https://github.com/cawalch/go-yara) alongside [`go-pe`](https://github.com/cawalch/go-pe)—without executing untrusted code, shelling out to external tools, or pulling in CGO dependencies.
+Use `go-pkg` to expose structured package metadata and lexical code facts to static scanners (such as [`go-yara`](https://github.com/cawalch/go-yara) alongside [`go-pe`](https://github.com/cawalch/go-pe)) without executing untrusted code, shelling out to external tools, or adding CGO dependencies.
 
 ## Features
 
@@ -73,7 +73,7 @@ if delta.AddedNetworkCall && delta.AddedEncodedExec {
 
 ## Why pair `go-pkg` with YARA
 
-The value of YARA is authoring, reviewing, and shipping detections as `.yar` rules without modifying or recompiling Go code. `go-pkg` acts as the pure-Go parser layer—just as [`go-pe`](https://github.com/cawalch/go-pe) backs `import "pe"` in [`go-yara`](https://github.com/cawalch/go-yara)—so rule authors can combine structural package and syntax predicates with YARA's string and regex engine directly in `.yar` files.
+YARA lets you author, review, and ship detections in `.yar` files without modifying or recompiling Go code. `go-pkg` provides the pure-Go parser layer (mirroring how [`go-pe`](https://github.com/cawalch/go-pe) backs `import "pe"` in [`go-yara`](https://github.com/cawalch/go-yara)) so your rules can combine structural package and syntax predicates with YARA's pattern matching.
 
 ### Two integration models in `go-yara`
 
