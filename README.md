@@ -23,9 +23,10 @@ go get github.com/cawalch/go-pkg
 
 | Package | Purpose | Key entry points |
 |---|---|---|
-| `github.com/cawalch/go-pkg` | Parses npm `package.json` and PyPI `pyproject.toml` manifests, resolves install-hook targets, classifies archive roles, and hashes security-relevant metadata. | `ParseNPMManifest`, `ParsePyProject`, `Manifest.ReachesFile`, `ClassifyRole`, `IsGeneratedJS`, `SelfHostedURLs` |
+| `github.com/cawalch/go-pkg` | Parses npm `package.json` and PyPI `pyproject.toml` manifests, computes transitive install-time reachability closures (`ReachabilityGraph`), diffs archive versions (`DiffArchives`), and classifies file roles. | `ParseNPMManifest`, `ParsePyProject`, `ReachabilityGraph`, `DiffArchives`, `ClassifyRole`, `IsGeneratedJS` |
 | `github.com/cawalch/go-pkg/js` | Scans JavaScript and TypeScript files for imports, calls, URLs, template interpolations, bulk environment reads, encoded execution, and persistence writes. | `js.Scan`, `js.Diff`, `js.Surface` |
 | `github.com/cawalch/go-pkg/py` | Scans Python files (`setup.py`, `.pth`, `sitecustomize.py`, build backends) for imports, calls, f-string interpolations, credential reads, `cmdclass` overwrites, and encoded execution. | `py.Scan`, `py.Diff`, `py.Surface` |
+| `github.com/cawalch/go-pkg/unpack` | Extracts and safely decodes bounded JS and Python encoded payloads (`atob`, `Buffer.from`, `String.fromCharCode`, `b64decode`, `zlib.decompress`, `codecs.decode`). | `unpack.Extract`, `unpack.Payload` |
 
 ## Usage
 
@@ -60,14 +61,19 @@ if pySurf.HasCmdClassOverwrite || pySurf.HasSysModulesExec {
 }
 ```
 
-### Diff capabilities across package versions
+### Diff capabilities and unpack obfuscated payloads
 
-Use `Diff` to identify capability spikes between a baseline release and a newer release:
+Use `DiffArchives` to detect newly added install hooks or execution capabilities across two versions of an archive, and use `ReachabilityGraph` to compute the transitive closure from install or startup hooks (including unpacked payloads from `unpack.Extract`):
 
 ```go
-delta := js.Diff(js.Scan(v1Bytes), js.Scan(v2Bytes))
-if delta.AddedNetworkCall && delta.AddedEncodedExec {
-	// Flag newly introduced remote or encoded execution behavior.
+delta := pkg.DiffArchives(v1Manifest, v2Manifest, v1Files, v2Files)
+if delta.RiskSpike {
+	// Flag newly introduced install hooks, encoded execution, or exfiltration.
+}
+
+report := pkg.ReachabilityGraph(manifest, files)
+if report.HasCollectorURL && report.HasNetworkCall {
+	// Flag capabilities reachable from preinstall, install, postinstall, or .pth hooks.
 }
 ```
 

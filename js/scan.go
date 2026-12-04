@@ -314,6 +314,8 @@ func scanInto(src []byte, s *Surface) {
 					}
 					if j < n && src[j] != '\'' && src[j] != '"' && src[j] != '`' {
 						s.HasDynamicRequire = true
+					} else if j < n {
+						expectFromImport = true
 					}
 				case "JSON.stringify", "Object.keys", "Object.values", "Object.entries", "Object.assign", "Object.fromEntries":
 					prevCall = callName
