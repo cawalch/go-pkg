@@ -27,6 +27,7 @@ go get github.com/cawalch/go-pkg
 | `github.com/cawalch/go-pkg/js` | Scans JavaScript and TypeScript files for imports, calls, URLs, template interpolations, bulk environment reads, encoded execution, and persistence writes. | `js.Scan`, `js.Diff`, `js.Surface` |
 | `github.com/cawalch/go-pkg/py` | Scans Python files (`setup.py`, `.pth`, `sitecustomize.py`, build backends) for imports, calls, f-string interpolations, credential reads, `cmdclass` overwrites, and encoded execution. | `py.Scan`, `py.Diff`, `py.Surface` |
 | `github.com/cawalch/go-pkg/unpack` | Extracts and safely decodes bounded JS and Python encoded payloads (`atob`, `Buffer.from`, `String.fromCharCode`, `b64decode`, `zlib.decompress`, `codecs.decode`). | `unpack.Extract`, `unpack.Payload` |
+| `github.com/cawalch/go-pkg/force` | Executes JS and Python install scripts in a bounded forced-execution micro-VM with counterfactual tainted proxies to surface environment-keyed and DevGating flows. | `force.Run`, `force.Trace`, `force.SinkEvent` |
 
 ## Usage
 
