@@ -1,0 +1,41 @@
+version: "2"
+
+linters:
+  enable:
+    - depguard
+    - errcheck
+    - errorlint
+    - exhaustive
+    - godoclint
+    - govet
+    - ineffassign
+    - intrange
+    - nilerr
+    - perfsprint
+    - revive
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+  settings:
+    depguard:
+      rules:
+        stdlib:
+          # go-pkg ships with zero third-party dependencies (go.mod), so only the
+          # standard library and this module's own packages may be imported.
+          list-mode: strict
+          allow:
+            - $gostd
+            - github.com/cawalch/go-pkg
+    exhaustive:
+      default-signifies-exhaustive: true
+    revive:
+      rules:
+        - name: redefines-builtin-id
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - perfsprint
+          - unparam
+          - revive

@@ -111,6 +111,8 @@ func scanInto(src []byte, s *Surface) {
 	for i := 0; i < n; i++ {
 		b := src[i]
 		switch state {
+		case pyCode:
+			// Handled below.
 		case pyComment:
 			if b == '\n' {
 				state = pyCode

@@ -112,6 +112,8 @@ func scanInto(src []byte, s *Surface) {
 	for i := 0; i < n; i++ {
 		b := src[i]
 		switch state {
+		case stCode:
+			// Handled below.
 		case stLineComment:
 			if b == '\n' {
 				state = stCode
@@ -150,7 +152,7 @@ func scanInto(src []byte, s *Surface) {
 				(state == stTemplate && b == '`')
 			if closed {
 				lit := src[strStart:i]
-				inspectStringLiteral(lit, prevIdent, prevCall, expectFromImport, s, addImport, addURL)
+				inspectStringLiteral(lit, prevIdent, expectFromImport, s, addImport, addURL)
 				expectFromImport = false
 				state = stCode
 				canRegex = false
@@ -275,7 +277,7 @@ func scanInto(src []byte, s *Surface) {
 	}
 }
 
-func inspectStringLiteral(lit []byte, prevIdent, prevCall string, expectFromImport bool, s *Surface, addImport, addURL func(string)) {
+func inspectStringLiteral(lit []byte, prevIdent string, expectFromImport bool, s *Surface, addImport, addURL func(string)) {
 	if len(lit) == 0 {
 		return
 	}

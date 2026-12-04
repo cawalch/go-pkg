@@ -46,7 +46,7 @@ func BenchmarkScan100KB(b *testing.B) {
 	buf := []byte(strings.Repeat("x = os.getenv('FLAG')\n# comment https://example.com\n", 2000))
 	b.SetBytes(int64(len(buf)))
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		_ = Scan(buf)
 	}
 }

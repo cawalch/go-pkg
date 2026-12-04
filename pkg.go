@@ -1,6 +1,3 @@
-// Package pkg provides zero-dependency, single-pass parsers for software
-// distribution packages (npm tarballs, PyPI wheels and sdists) and their
-// security-relevant manifest, lifecycle, and file-role metadata.
 package pkg
 
 import (
@@ -300,7 +297,7 @@ func repoOrgFromURL(u string) string {
 
 func stripTOMLComment(line string) string {
 	inSingle, inDouble := false, false
-	for i := 0; i < len(line); i++ {
+	for i := range len(line) {
 		switch line[i] {
 		case '\'':
 			if !inDouble {
