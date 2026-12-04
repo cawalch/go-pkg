@@ -97,20 +97,22 @@ import "pkg"
 
 rule NPM_Install_Lifecycle_Downloader_Exec {
     strings:
-        $download = /(https?:\/\/[^\s'"<>]+|fetch\s*\(|axios\.(get|post)|curl\s)/ ascii nocase
+        $download = /(fetch\s*\(|axios\.(get|post)|curl\s)/ ascii nocase
     condition:
         // Evaluates only files reached by preinstall/install/postinstall.
-        (pkg.install_entry or not defined pkg.install_entry) and
-        js.imports("child_process") and
-        (js.calls("execSync") or js.calls("spawn")) and
-        $download
+        (pkg.install_entry or not defined pkg.install_entry) and (
+            (js.imports("child_process") and (js.calls("execSync") or js.calls("spawn")) and $download) or
+            js.has_tainted_exec
+        )
 }
 
 rule NPM_Environment_Secret_Exfil {
     condition:
-        // Distinguishes real network calls from validation error strings.
-        js.has_collector_url and js.has_network_call and
-        (js.has_secret_env_read or js.has_bulk_env_read)
+        // Distinguishes real network calls from validation error strings,
+        // and catches forced-branch or unpacked taint flows to remote hosts.
+        (js.has_collector_url and js.has_network_call and
+        (js.has_secret_env_read or js.has_bulk_env_read)) or
+        js.has_tainted_exfil
 }
 
 rule NPM_Obfuscated_Module_Loading {
@@ -125,14 +127,15 @@ import "py"
 
 rule Py_DevGating_Stager {
     condition:
-        // Detects sys.modules-gated or encoded execution in .pth and setup.py files.
-        py.has_sys_modules_exec or py.has_encoded_exec
+        // Detects sys.modules-gated, encoded, or forced-branch execution in .pth and setup.py files.
+        py.has_sys_modules_exec or py.has_encoded_exec or py.has_tainted_exec
 }
 
 rule Py_Install_Credential_Theft {
     condition:
-        // Ignores docstrings; requires an actual file-read primitive plus network call.
-        py.cred_reads(".npmrc") and py.has_network_call
+        // Ignores docstrings; requires an actual file-read primitive plus network call
+        // or a forced-execution taint flow to a network sink.
+        (py.cred_reads(".npmrc") and py.has_network_call) or py.has_tainted_exfil
 }
 ```
 
@@ -152,12 +155,29 @@ var npmModule = compiler.Module{
 		"js_bulk_env":     {Kind: compiler.ModuleBoolean},
 		"js_encoded_exec": {Kind: compiler.ModuleBoolean},
 		"js_persistence":  {Kind: compiler.ModuleBoolean},
+		"js_forced_exfil": {Kind: compiler.ModuleBoolean},
+		"js_forced_exec":  {Kind: compiler.ModuleBoolean},
 	}},
 }
 
 func scanFileOptions(manifest pkg.Manifest, memberPath string, src []byte) []compiler.ScannerOption {
 	reaches, resolved := manifest.ReachesFile(memberPath)
+	generated := pkg.IsGeneratedJS(src)
 	surf := js.Scan(src)
+	var forcedExfil, forcedExec bool
+	if !generated {
+		for _, dec := range unpack.Extract(src) {
+			sub := js.Scan(dec.Decoded)
+			surf.HasCollectorURL = surf.HasCollectorURL || sub.HasCollectorURL
+			surf.HasNetworkCall = surf.HasNetworkCall || sub.HasNetworkCall
+			surf.HasSecretEnvRead = surf.HasSecretEnvRead || sub.HasSecretEnvRead
+			surf.HasBulkEnvRead = surf.HasBulkEnvRead || sub.HasBulkEnvRead
+			surf.HasEncodedExec = surf.HasEncodedExec || sub.HasEncodedExec
+		}
+		tr := force.Run(force.LangJS, src)
+		forcedExfil = tr.HasTaintedExfil
+		forcedExec = tr.HasTaintedExec
+	}
 
 	facts := struct {
 		InstallEntry  *bool `yara:"install_entry"`
@@ -168,14 +188,18 @@ func scanFileOptions(manifest pkg.Manifest, memberPath string, src []byte) []com
 		JSBulkEnv     bool  `yara:"js_bulk_env"`
 		JSEncodedExec bool  `yara:"js_encoded_exec"`
 		JSPersistence bool  `yara:"js_persistence"`
+		JSForcedExfil bool  `yara:"js_forced_exfil"`
+		JSForcedExec  bool  `yara:"js_forced_exec"`
 	}{
-		Generated:     pkg.IsGeneratedJS(src),
+		Generated:     generated,
 		JSCollector:   surf.HasCollectorURL,
 		JSNetworkCall: surf.HasNetworkCall,
 		JSSecretEnv:   surf.HasSecretEnvRead,
 		JSBulkEnv:     surf.HasBulkEnvRead,
 		JSEncodedExec: surf.HasEncodedExec,
 		JSPersistence: surf.HasPersistence,
+		JSForcedExfil: forcedExfil,
+		JSForcedExec:  forcedExec,
 	}
 	if resolved {
 		facts.InstallEntry = &reaches
