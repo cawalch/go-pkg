@@ -213,7 +213,12 @@ func ClassifyRole(memberPath string, src []byte) FileRole {
 		return RoleNative
 	case strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".txt") || strings.HasSuffix(lower, ".rst"):
 		return RoleDoc
-	case strings.Contains(lower, "/test/") || strings.Contains(lower, "/tests/") || strings.Contains(lower, "/__tests__/") || strings.HasSuffix(lower, ".test.js") || strings.HasSuffix(lower, ".spec.js"):
+	case strings.HasPrefix(lower, "test/") || strings.HasPrefix(lower, "tests/") || strings.HasPrefix(lower, "__tests__/") ||
+		strings.Contains(lower, "/test/") || strings.Contains(lower, "/tests/") || strings.Contains(lower, "/__tests__/") ||
+		strings.HasSuffix(lower, ".test.js") || strings.HasSuffix(lower, ".spec.js") ||
+		strings.HasSuffix(lower, ".test.ts") || strings.HasSuffix(lower, ".spec.ts") ||
+		strings.HasSuffix(lower, ".test.mjs") || strings.HasSuffix(lower, ".spec.mjs") ||
+		strings.HasSuffix(lower, ".test.cjs") || strings.HasSuffix(lower, ".spec.cjs"):
 		return RoleTest
 	case strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".mjs") || strings.HasSuffix(lower, ".cjs") || strings.HasSuffix(lower, ".ts") || strings.HasSuffix(lower, ".mts") || strings.HasSuffix(lower, ".cts"):
 		if IsGeneratedJS(src) {

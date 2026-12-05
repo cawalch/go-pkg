@@ -60,7 +60,7 @@ func extract(src []byte, depth int, candidates *int, out *[]Payload) {
 
 		// Check fast first-byte dispatch before matching full prefixes.
 		switch src[i] {
-		case 'a', 'B', 'S', 'b', 'z':
+		case 'a', 'B', 'S', 'b', 'c', 'u', 'z':
 		default:
 			i++
 			continue
@@ -363,6 +363,12 @@ func evalCodecsDecode(src []byte, argStart int, depth int, candidates *int) (str
 			return "", nil, 0, false
 		}
 		return "codecs.decode(hex)", decoded, endPos, true
+	case "base64", "base64_codec":
+		decoded, ok := decodeBase64(arg)
+		if !ok {
+			return "", nil, 0, false
+		}
+		return "codecs.decode(base64)", decoded, endPos, true
 	default:
 		return "", nil, 0, false
 	}

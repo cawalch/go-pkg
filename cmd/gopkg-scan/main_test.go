@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"testing"
+
+	"github.com/cawalch/go-pkg"
 )
 
 func makeTarGz(t *testing.T, files map[string]string) []byte {
@@ -52,6 +54,9 @@ func TestScanArchiveAndDiff(t *testing.T) {
 	if len(res.Unpacked) == 0 {
 		t.Fatal("expected unpacked payload summary")
 	}
+	if len(res.Forced) == 0 || !res.Forced[0].Trace.HasTaintedExfil {
+		t.Fatalf("expected forced-execution tainted exfil trace, got %+v", res.Forced)
+	}
 
 	m1, f1, err := loadArchive("demo-1.0.0.tgz", v1)
 	if err != nil {
@@ -61,12 +66,8 @@ func TestScanArchiveAndDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	diff := m1
-	_ = diff
-	d := func() bool {
-		return len(f1) > 0 && len(f2) > 0 && m1.FactsHash != m2.FactsHash
-	}()
-	if !d {
-		t.Fatal("expected archive manifests to differ")
+	diff := pkg.DiffArchives(m1, m2, f1, f2)
+	if !diff.RiskSpike || !diff.AddedInstallHook || !diff.AddedCollectorURL {
+		t.Fatalf("expected RiskSpike diff between v1 and v2, got %+v", diff)
 	}
 }

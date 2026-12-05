@@ -122,8 +122,9 @@ func scanInto(src []byte, s *Surface) {
 
 	addCall := func(name string) {
 		if !seenCalls[name] {
-			seenCalls[name] = true
-			s.Calls = append(s.Calls, name)
+			owned := strings.Clone(name)
+			seenCalls[owned] = true
+			s.Calls = append(s.Calls, owned)
 		}
 	}
 	addImport := func(spec string) {
@@ -143,6 +144,7 @@ func scanInto(src []byte, s *Surface) {
 	var prevWasDot bool
 	var prevCall string // tracks outer call for EncodedExec / EnvBulk
 	var expectFromImport bool
+	var expectEnvIndex bool
 	var strStart int
 	var hasPersistencePath bool
 	var hasWriteOrExec bool
@@ -189,7 +191,7 @@ func scanInto(src []byte, s *Surface) {
 			}
 			if state == stTemplate && b == '$' && i+1 < n && src[i+1] == '{' {
 				// Flush template chunk before `${...}` and switch to code mode.
-				inspectStringLiteral(src[strStart:i], prevIdent, expectFromImport, s, &hasPersistencePath, addImport, addURL)
+				inspectStringLiteral(src[strStart:i], prevIdent, expectFromImport, expectEnvIndex, s, &hasPersistencePath, addImport, addURL)
 				templateBraces = append(templateBraces, 1)
 				i++
 				state = stCode
@@ -201,8 +203,9 @@ func scanInto(src []byte, s *Surface) {
 				(state == stTemplate && b == '`')
 			if closed {
 				lit := src[strStart:i]
-				inspectStringLiteral(lit, prevIdent, expectFromImport, s, &hasPersistencePath, addImport, addURL)
+				inspectStringLiteral(lit, prevIdent, expectFromImport, expectEnvIndex, s, &hasPersistencePath, addImport, addURL)
 				expectFromImport = false
+				expectEnvIndex = false
 				state = stCode
 				canRegex = false
 			}
@@ -266,9 +269,12 @@ func scanInto(src []byte, s *Surface) {
 				i++
 			}
 			ident := unsafe.String(&src[start], i+1-start)
-			if ident == "from" || ident == "import" {
+			if !prevWasDot && (ident == "from" || ident == "import") {
 				expectFromImport = true
+			} else {
+				expectFromImport = false
 			}
+			expectEnvIndex = false
 			if prevWasDot && (prevIdent == "process.env" || prevIdent == "env") && secretEnvNames[ident] {
 				s.HasSecretEnvRead = true
 			}
@@ -338,6 +344,12 @@ func scanInto(src []byte, s *Surface) {
 		}
 
 		if !isSpace(b) {
+			if b == '[' && (prevIdent == "process.env" || prevIdent == "env") {
+				expectEnvIndex = true
+			} else {
+				expectEnvIndex = false
+			}
+			expectFromImport = false
 			prevIdent = ""
 			prevWasDot = false
 			canRegex = b == '=' || b == '(' || b == '[' || b == ',' || b == ':' || b == ';' || b == '!' || b == '&' || b == '|' || b == '?' || b == '{' || b == '}' || b == '~' || b == '^' || b == '+' || b == '-' || b == '*' || b == '%' || b == '<' || b == '>'
@@ -348,9 +360,12 @@ func scanInto(src []byte, s *Surface) {
 	}
 }
 
-func inspectStringLiteral(lit []byte, prevIdent string, expectFromImport bool, s *Surface, hasPersistencePath *bool, addImport, addURL func(string)) {
+func inspectStringLiteral(lit []byte, prevIdent string, expectFromImport, expectEnvIndex bool, s *Surface, hasPersistencePath *bool, addImport, addURL func(string)) {
 	if len(lit) == 0 {
 		return
+	}
+	if expectEnvIndex && secretEnvNames[unsafe.String(&lit[0], len(lit))] {
+		s.HasSecretEnvRead = true
 	}
 	if expectFromImport || prevIdent == "require" || prevIdent == "import" {
 		if !bytes.ContainsAny(lit, " \t\n") && len(lit) < 160 {

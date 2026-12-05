@@ -108,6 +108,36 @@ func TestExtractTransforms(t *testing.T) {
 			transform: "zlib.decompress(b64decode)",
 			decoded:   want,
 		},
+		{
+			name:      "py_urlsafe_b64decode",
+			src:       `exec(urlsafe_b64decode('` + b64 + `'))`,
+			transform: "urlsafe_b64decode",
+			decoded:   want,
+		},
+		{
+			name:      "py_base64_urlsafe_b64decode",
+			src:       `exec(base64.urlsafe_b64decode('` + b64 + `'))`,
+			transform: "base64.urlsafe_b64decode",
+			decoded:   want,
+		},
+		{
+			name:      "py_codecs_rot13",
+			src:       `exec(codecs.decode("uggcf://rivy.rknzcyr/cnlybnq.fu", "rot_13"))`,
+			transform: "codecs.decode(rot_13)",
+			decoded:   want,
+		},
+		{
+			name:      "py_codecs_hex",
+			src:       `exec(codecs.decode("` + hexStr + `", "hex"))`,
+			transform: "codecs.decode(hex)",
+			decoded:   want,
+		},
+		{
+			name:      "py_codecs_base64",
+			src:       `exec(codecs.decode(b"` + b64 + `", "base64"))`,
+			transform: "codecs.decode(base64)",
+			decoded:   want,
+		},
 	}
 
 	for _, tc := range tests {

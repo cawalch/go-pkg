@@ -115,6 +115,9 @@ func TestUnresolvedHookAndFactsHashStability(t *testing.T) {
 	if r := ClassifyRole("pkg/tests/a.test.js", nil); r != RoleTest {
 		t.Fatalf("got %q, want test", r)
 	}
+	if r := ClassifyRole("tests/helper.spec.ts", nil); r != RoleTest {
+		t.Fatalf("got %q, want test", r)
+	}
 	if r := ClassifyRole("pkg/bin/helper.dll", nil); r != RoleNative {
 		t.Fatalf("got %q, want native", r)
 	}

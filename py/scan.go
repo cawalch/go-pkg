@@ -123,14 +123,16 @@ func scanInto(src []byte, s *Surface) {
 
 	addCall := func(name string) {
 		if !seenCalls[name] {
-			seenCalls[name] = true
-			s.Calls = append(s.Calls, name)
+			owned := strings.Clone(name)
+			seenCalls[owned] = true
+			s.Calls = append(s.Calls, owned)
 		}
 	}
 	addImport := func(mod string) {
 		if mod != "" && !seenImports[mod] {
-			seenImports[mod] = true
-			s.Imports = append(s.Imports, mod)
+			owned := strings.Clone(mod)
+			seenImports[owned] = true
+			s.Imports = append(s.Imports, owned)
 		}
 	}
 	addURL := func(u string) {
@@ -153,6 +155,7 @@ func scanInto(src []byte, s *Surface) {
 	var hasExecEval bool
 	var inImportLine bool
 	var inFromImport bool
+	var skipImportAlias bool
 	var strStart int
 	var strIsFString bool
 	var fstringStack []pyState
@@ -168,6 +171,7 @@ func scanInto(src []byte, s *Surface) {
 				state = pyCode
 				inImportLine = false
 				inFromImport = false
+				skipImportAlias = false
 			}
 			continue
 		case pyTripleSingle:
@@ -263,6 +267,7 @@ func scanInto(src []byte, s *Surface) {
 		if b == '\n' {
 			inImportLine = false
 			inFromImport = false
+			skipImportAlias = false
 			prevIdent = ""
 			prevWasDot = false
 			continue
@@ -285,12 +290,18 @@ func scanInto(src []byte, s *Surface) {
 			case "from":
 				inFromImport = true
 				inImportLine = false
+				skipImportAlias = false
 			case "import":
 				if inFromImport {
 					// `from X import Y` -> X was already captured before `import`
 					inFromImport = false
 				} else {
 					inImportLine = true
+				}
+				skipImportAlias = false
+			case "as":
+				if inImportLine {
+					skipImportAlias = true
 				}
 			case "cmdclass":
 				// Peek '=' after optional whitespace
@@ -312,7 +323,11 @@ func scanInto(src []byte, s *Surface) {
 			if inFromImport && ident != "from" {
 				addImport(prevIdent)
 			} else if inImportLine && ident != "import" && ident != "as" {
-				addImport(prevIdent)
+				if skipImportAlias {
+					skipImportAlias = false
+				} else {
+					addImport(prevIdent)
+				}
 			}
 			continue
 		}
@@ -343,8 +358,8 @@ func scanInto(src []byte, s *Surface) {
 					s.HasDynamicImport = true
 				case "urlopen", "urllib.request.urlopen", "requests.get", "requests.post", "requests.put", "requests.request", "httpx.get", "httpx.post", "http.client.HTTPSConnection", "http.client.HTTPConnection", "socket.socket", "socket.create_connection":
 					s.HasNetworkCall = true
-				case "b64decode", "base64.b64decode", "zlib.decompress", "codecs.decode", "bytes.fromhex", "fromhex", "marshal.loads":
-					if prevCall == "exec" || prevCall == "eval" {
+				case "b64decode", "base64.b64decode", "urlsafe_b64decode", "base64.urlsafe_b64decode", "zlib.decompress", "codecs.decode", "bytes.fromhex", "fromhex", "marshal.loads":
+					if prevCall == "exec" || prevCall == "eval" || prevCall == "compile" {
 						s.HasEncodedExec = true
 					}
 				}

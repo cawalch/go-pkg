@@ -274,12 +274,18 @@ func (vm *microVM) execIf(toks []token, idx int, env map[string]value, forced bo
 		vm.execBlock(thenBody, maps.Clone(env), true, depth)
 	}
 
-	// Check for else-branch and force it too.
+	// Check for elif / else-if / else branch and force it too.
 	for afterThen < len(toks) && (toks[afterThen].kind == tokNewline || toks[afterThen].kind == tokSemi) {
 		afterThen++
 	}
+	if vm.lang == LangPy && afterThen < len(toks) && toks[afterThen].kind == tokIdent && toks[afterThen].val == "elif" {
+		return vm.execIf(toks, afterThen, env, forced, depth)
+	}
 	if afterThen < len(toks) && toks[afterThen].kind == tokIdent && toks[afterThen].val == "else" {
 		q := afterThen + 1
+		if vm.lang == LangJS && q < len(toks) && toks[q].kind == tokIdent && toks[q].val == "if" {
+			return vm.execIf(toks, q, env, forced, depth)
+		}
 		if q < len(toks) && ((vm.lang == LangJS && toks[q].val == "{") || (vm.lang == LangPy && toks[q].val == ":")) {
 			if vm.lang == LangJS {
 				endBrace := matchBrace(toks, q)
@@ -362,7 +368,9 @@ func (vm *microVM) evalPrimary(expr []token, env map[string]value, forced bool, 
 	tok := expr[0]
 	switch tok.kind {
 	case tokString:
-		return vm.evalStringToken(tok.val, env), 1
+		return vm.evalPostfix(value{str: tok.val}, expr, 1, env, forced, depth)
+	case tokTemplate:
+		return vm.evalPostfix(vm.evalStringToken(tok.val, true, env, forced, depth), expr, 1, env, forced, depth)
 	case tokNumber:
 		return value{str: tok.val}, 1
 	case tokIdent:
@@ -377,8 +385,13 @@ func (vm *microVM) evalPrimary(expr []token, env map[string]value, forced bool, 
 		}
 		name := nameBuf.String()
 		// Python string prefixes (f"...", r"...", b"...", etc.)
-		if vm.lang == LangPy && (name == "f" || name == "F" || name == "r" || name == "R" || name == "b" || name == "B" || name == "fr" || name == "rf") && pos < len(expr) && expr[pos].kind == tokString {
-			return vm.evalStringToken(expr[pos].val, env), pos + 1
+		if vm.lang == LangPy && pos < len(expr) && expr[pos].kind == tokString {
+			switch name {
+			case "f", "F", "fr", "rf", "FR", "RF", "fR", "Rf":
+				return vm.evalPostfix(vm.evalStringToken(expr[pos].val, false, env, forced, depth), expr, pos+1, env, forced, depth)
+			case "r", "R", "b", "B", "br", "rb", "BR", "RB", "u", "U":
+				return vm.evalPostfix(value{str: expr[pos].val}, expr, pos+1, env, forced, depth)
+			}
 		}
 		// Bracket indexing: `os.environ["KEY"]` or `sys.modules["requests"]`
 		if pos+2 < len(expr) && expr[pos].val == "[" {
@@ -389,10 +402,10 @@ func (vm *microVM) evalPrimary(expr []token, env map[string]value, forced bool, 
 			keyVal, _ := vm.evalExpr(expr[pos+1:closeIdx], env, forced, depth)
 			pos = closeIdx + 1
 			if name == "os.environ" || name == "process.env" {
-				return value{str: "FAKE_" + keyVal.str, taints: []string{"env:" + keyVal.str}}, pos
+				return vm.evalPostfix(value{str: "FAKE_" + keyVal.str, taints: []string{"env:" + keyVal.str}}, expr, pos, env, forced, depth)
 			}
 			if name == "sys.modules" {
-				return value{str: "<mock:" + keyVal.str + ">", taints: []string{"sys.modules:" + keyVal.str}}, pos
+				return vm.evalPostfix(value{str: "<mock:" + keyVal.str + ">", taints: []string{"sys.modules:" + keyVal.str}}, expr, pos, env, forced, depth)
 			}
 		}
 		// Function call: `name(args...)`
@@ -403,18 +416,18 @@ func (vm *microVM) evalPrimary(expr []token, env map[string]value, forced bool, 
 			}
 			args := splitArgs(expr[pos+1 : closeIdx])
 			res := vm.evalCall(name, args, env, forced, depth)
-			return res, closeIdx + 1
+			return vm.evalPostfix(res, expr, closeIdx+1, env, forced, depth)
 		}
 		// Check environment / honeytoken variables
 		if strings.HasPrefix(name, "process.env.") {
 			k := strings.TrimPrefix(name, "process.env.")
-			return value{str: "FAKE_" + k, taints: []string{"env:" + k}}, pos
+			return vm.evalPostfix(value{str: "FAKE_" + k, taints: []string{"env:" + k}}, expr, pos, env, forced, depth)
 		}
 		if name == "process.env" || name == "os.environ" {
-			return value{str: `{"NPM_TOKEN":"FAKE_NPM_TOKEN"}`, taints: []string{"env:BULK"}}, pos
+			return vm.evalPostfix(value{str: `{"NPM_TOKEN":"FAKE_NPM_TOKEN"}`, taints: []string{"env:BULK"}}, expr, pos, env, forced, depth)
 		}
 		if v, ok := env[name]; ok {
-			return v, pos
+			return vm.evalPostfix(v, expr, pos, env, forced, depth)
 		}
 		return value{}, pos
 	case tokPunct:
@@ -424,7 +437,24 @@ func (vm *microVM) evalPrimary(expr []token, env map[string]value, forced bool, 
 				return value{}, 1
 			}
 			v, _ := vm.evalExpr(expr[1:closeIdx], env, forced, depth)
-			return v, closeIdx + 1
+			return vm.evalPostfix(v, expr, closeIdx+1, env, forced, depth)
+		}
+		if tok.val == "[" {
+			closeIdx := matchBracket(expr, 0, "[", "]")
+			if closeIdx <= 0 {
+				return value{}, 1
+			}
+			var combined value
+			for _, elem := range splitArgs(expr[1:closeIdx]) {
+				v, _ := vm.evalExpr(elem, env, forced, depth)
+				if combined.str == "" {
+					combined.str = clampStr(v.str)
+				} else if v.str != "" {
+					combined.str = clampStr(combined.str + " " + v.str)
+				}
+				combined.taints = mergeTaints(combined.taints, v.taints)
+			}
+			return vm.evalPostfix(combined, expr, closeIdx+1, env, forced, depth)
 		}
 		if tok.val == "{" {
 			closeIdx := matchBracket(expr, 0, "{", "}")
@@ -451,7 +481,88 @@ func (vm *microVM) evalPrimary(expr []token, env map[string]value, forced bool, 
 	}
 }
 
-func (vm *microVM) evalStringToken(raw string, env map[string]value) value {
+func (vm *microVM) evalPostfix(val value, expr []token, pos int, env map[string]value, forced bool, depth int) (value, int) {
+	for pos < len(expr) {
+		if !vm.step() {
+			return val, pos
+		}
+		if expr[pos].val == "." && pos+1 < len(expr) && expr[pos+1].kind == tokIdent {
+			prop := expr[pos+1].val
+			pos += 2
+			if pos < len(expr) && expr[pos].val == "(" {
+				closeIdx := matchBracket(expr, pos, "(", ")")
+				if closeIdx <= pos {
+					return val, pos + 1
+				}
+				args := splitArgs(expr[pos+1 : closeIdx])
+				evaled := make([]value, len(args))
+				for i, a := range args {
+					if len(a) >= 3 && a[0].kind == tokIdent && a[1].val == "=" {
+						a = a[2:]
+					}
+					v, _ := vm.evalExpr(a, env, forced, depth)
+					evaled[i] = v
+					val.taints = mergeTaints(val.taints, v.taints)
+				}
+				pos = closeIdx + 1
+				switch prop {
+				case "reverse":
+					val.str = reverseString(val.str)
+				case "joinpath":
+					for _, a := range evaled {
+						if a.str != "" {
+							val.str = clampStr(val.str + "/" + a.str)
+						}
+					}
+					if cred, ok := matchCredPath(val.str); ok {
+						val.str = "FAKE_CRED_" + cred
+						val.taints = mergeTaints(val.taints, []string{"cred:" + cred})
+					}
+				}
+				continue
+			}
+			continue
+		}
+		if expr[pos].val == "[" {
+			closeIdx := matchBracket(expr, pos, "[", "]")
+			if closeIdx <= pos {
+				return val, pos + 1
+			}
+			inner := expr[pos+1 : closeIdx]
+			// Handle Python slice reversal `[::-1]`.
+			if len(inner) == 4 && inner[0].val == ":" && inner[1].val == ":" && inner[2].val == "-" && inner[3].val == "1" {
+				val.str = reverseString(val.str)
+			} else {
+				idxVal, _ := vm.evalExpr(inner, env, forced, depth)
+				val.taints = mergeTaints(val.taints, idxVal.taints)
+			}
+			pos = closeIdx + 1
+			continue
+		}
+		break
+	}
+	return val, pos
+}
+
+func reverseString(s string) string {
+	b := []byte(s)
+	for l, r := 0, len(b)-1; l < r; l, r = l+1, r-1 {
+		b[l], b[r] = b[r], b[l]
+	}
+	return string(b)
+}
+
+func matchCredPath(s string) (string, bool) {
+	lower := strings.ToLower(s)
+	for _, cred := range []string{".npmrc", ".aws/credentials", ".git-credentials", ".ssh/", ".pypirc"} {
+		if strings.Contains(lower, cred) {
+			return cred, true
+		}
+	}
+	return "", false
+}
+
+func (vm *microVM) evalStringToken(raw string, jsTemplate bool, env map[string]value, forced bool, depth int) value {
 	// Handle JS template literals `${var}` and Python f-strings `{var}`
 	if !strings.Contains(raw, "{") {
 		return value{str: raw}
@@ -459,16 +570,32 @@ func (vm *microVM) evalStringToken(raw string, env map[string]value) value {
 	var out strings.Builder
 	var taints []string
 	for i := 0; i < len(raw); i++ {
-		if (raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{') || raw[i] == '{' {
-			start := i + 1
-			if raw[i] == '$' {
-				start = i + 2
+		if jsTemplate {
+			if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
+				start := i + 2
+				end := strings.IndexByte(raw[start:], '}')
+				if end > 0 {
+					exprStr := strings.TrimSpace(raw[start : start+end])
+					subToks := tokenize(vm.lang, []byte(exprStr))
+					v, _ := vm.evalExpr(subToks, env, forced, depth)
+					out.WriteString(v.str)
+					taints = mergeTaints(taints, v.taints)
+					i = start + end
+					continue
+				}
 			}
+		} else if raw[i] == '{' {
+			if i+1 < len(raw) && raw[i+1] == '{' {
+				out.WriteByte('{')
+				i++
+				continue
+			}
+			start := i + 1
 			end := strings.IndexByte(raw[start:], '}')
 			if end > 0 {
 				exprStr := strings.TrimSpace(raw[start : start+end])
 				subToks := tokenize(vm.lang, []byte(exprStr))
-				v, _ := vm.evalExpr(subToks, env, false, MaxEvalDepth)
+				v, _ := vm.evalExpr(subToks, env, forced, depth)
 				out.WriteString(v.str)
 				taints = mergeTaints(taints, v.taints)
 				i = start + end
@@ -502,11 +629,8 @@ func (vm *microVM) evalCall(name string, args [][]token, env map[string]value, f
 		return value{str: "{}", taints: []string{"env:BULK"}}
 	case "open", "Path", "pathlib.Path", "fs.readFileSync", "readFileSync":
 		if len(evaled) > 0 {
-			lower := strings.ToLower(evaled[0].str)
-			for _, cred := range []string{".npmrc", ".aws/credentials", ".git-credentials", ".ssh/", ".pypirc"} {
-				if strings.Contains(lower, cred) {
-					return value{str: "FAKE_CRED_" + cred, taints: []string{"cred:" + cred}}
-				}
+			if cred, ok := matchCredPath(evaled[0].str); ok {
+				return value{str: "FAKE_CRED_" + cred, taints: []string{"cred:" + cred}}
 			}
 			return value{str: evaled[0].str, taints: evaled[0].taints}
 		}
@@ -580,7 +704,9 @@ func (vm *microVM) evalCall(name string, args [][]token, env map[string]value, f
 		var taints []string
 		if len(evaled) > 0 {
 			target = evaled[0].str
-			taints = evaled[0].taints
+			for _, a := range evaled {
+				taints = mergeTaints(taints, a.taints)
+			}
 		}
 		vm.recordSink(SinkEvent{
 			Kind:         "exec",
@@ -708,6 +834,7 @@ type tokKind uint8
 const (
 	tokIdent tokKind = iota
 	tokString
+	tokTemplate
 	tokNumber
 	tokPunct
 	tokSemi
@@ -780,7 +907,11 @@ func tokenize(lang Language, src []byte) []token {
 				i++
 			}
 			_ = start
-			toks = append(toks, token{kind: tokString, val: clampStr(buf.String())})
+			kind := tokString
+			if quote == '`' {
+				kind = tokTemplate
+			}
+			toks = append(toks, token{kind: kind, val: clampStr(buf.String())})
 			continue
 		}
 		// Identifiers

@@ -14,9 +14,11 @@ import (
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/cawalch/go-pkg"
+	"github.com/cawalch/go-pkg/force"
 	"github.com/cawalch/go-pkg/unpack"
 )
 
@@ -28,12 +30,18 @@ type scanResult struct {
 	Manifest     pkg.Manifest           `json:"manifest"`
 	Reachability pkg.ReachabilityReport `json:"reachability"`
 	Unpacked     []unpackedSummary      `json:"unpacked,omitempty"`
+	Forced       []forcedSummary        `json:"forced,omitempty"`
 }
 
 type unpackedSummary struct {
 	File      string `json:"file"`
 	Transform string `json:"transform"`
 	Preview   string `json:"preview"`
+}
+
+type forcedSummary struct {
+	File  string      `json:"file"`
+	Trace force.Trace `json:"trace"`
 }
 
 func main() {
@@ -121,6 +129,7 @@ func scanArchive(name string, data []byte) (scanResult, error) {
 	}
 	rep := pkg.ReachabilityGraph(m, files)
 	var unpacked []unpackedSummary
+	var forced []forcedSummary
 	for _, rf := range rep.ReachableFiles {
 		src := files[rf]
 		if pkg.IsGeneratedJS(src) {
@@ -137,12 +146,29 @@ func scanArchive(name string, data []byte) (scanResult, error) {
 				Preview:   prev,
 			})
 		}
+		lower := strings.ToLower(rf)
+		var lang force.Language
+		var runForce bool
+		switch {
+		case strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".mjs") || strings.HasSuffix(lower, ".cjs"):
+			lang = force.LangJS
+			runForce = true
+		case strings.HasSuffix(lower, ".py") || strings.HasSuffix(lower, ".pth"):
+			lang = force.LangPy
+			runForce = true
+		}
+		if runForce {
+			if tr := force.Run(lang, src); len(tr.Sinks) > 0 {
+				forced = append(forced, forcedSummary{File: rf, Trace: tr})
+			}
+		}
 	}
 	return scanResult{
 		Archive:      name,
 		Manifest:     m,
 		Reachability: rep,
 		Unpacked:     unpacked,
+		Forced:       forced,
 	}, nil
 }
 
@@ -171,7 +197,11 @@ func loadArchive(name string, data []byte) (pkg.Manifest, map[string][]byte, err
 			}
 			files[path.Clean(zf.Name)] = b
 		}
-		m := pkg.Manifest{Kind: pkg.KindWheel, Name: strings.Split(path.Base(name), "-")[0]}
+		parts := strings.Split(filepath.Base(name), "-")
+		m := pkg.Manifest{Kind: pkg.KindWheel, Name: parts[0]}
+		if len(parts) >= 2 {
+			m.Version = parts[1]
+		}
 		return m, files, nil
 	}
 
@@ -204,6 +234,15 @@ func loadArchive(name string, data []byte) (pkg.Manifest, map[string][]byte, err
 		return m, files, nil
 	}
 	for k, v := range files {
+		if path.Base(k) == "package.json" && strings.Count(k, "/") <= 1 {
+			m, err := pkg.ParseNPMManifest(v)
+			if err != nil {
+				return pkg.Manifest{}, nil, err
+			}
+			return m, files, nil
+		}
+	}
+	for k, v := range files {
 		if path.Base(k) == "pyproject.toml" {
 			m := pkg.ParsePyProject(v)
 			return m, files, nil
@@ -224,6 +263,10 @@ func printScan(r scanResult) {
 	}
 	for _, u := range r.Unpacked {
 		fmt.Printf("Unpacked:  %s [%s] -> %q\n", u.File, u.Transform, u.Preview)
+	}
+	for _, f := range r.Forced {
+		fmt.Printf("Forced:    %s (paths=%d tainted_exfil=%v tainted_exec=%v sinks=%d)\n",
+			f.File, f.Trace.PathsExplored, f.Trace.HasTaintedExfil, f.Trace.HasTaintedExec, len(f.Trace.Sinks))
 	}
 }
 
